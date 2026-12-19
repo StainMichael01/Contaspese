@@ -160,6 +160,9 @@ h1,h2,h3,p,ol,ul{margin:0}
 .row:first-child{border-top:0}
 .row-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
 .row-name{font-weight:600;overflow-wrap:anywhere}
+.row > .amt{flex:none;max-width:48%;overflow:hidden;text-overflow:ellipsis}
+.row-main{flex:1 1 40%}
+.day-h > .amt{overflow:hidden;text-overflow:ellipsis;min-width:0}
 .row-sub{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
 .amt{font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:600}
 .amt.pos{color:var(--in)}
@@ -425,6 +428,8 @@ code{font-family:var(--font-mono);font-size:.84em;background:var(--accent-soft);
       <button class="btn" id="backup" type="button" hidden>Salva un backup</button>
       <label class="file ghost" id="restore-l" hidden><span>Ripristina da un backup</span><input type="file" id="restore" accept=".json,application/json"></label>
       <button class="btn ghost" id="csv" type="button" hidden>Esporta tutti i movimenti in CSV</button>
+      <button class="btn danger" id="wipe" type="button">Cancella tutti i movimenti</button>
+      <p class="hint">Cancella movimenti, categorie e regole da questo telefono. Il collegamento ad Apple Pay resta. I pagamenti Apple Pay già importati non tornano: li recuperi caricando la lista movimenti della banca.</p>
     </div>
   </section>
 </div>
@@ -600,6 +605,7 @@ const L = (() => {
 
   // One payment per line, fields separated by ; | or tab, in any order:
   // date ; merchant ; amount ; card.  The key is stable across re-imports of an append-only file.
+  const MAX_CENTS = 10000000;   // 100.000 €: anything larger in a payment line is a misread, not a payment
   function parseLines(text) {
     const seen = {}, out = [];
     String(text || '').split(/\r?\n/).forEach(raw => {
@@ -618,6 +624,8 @@ const L = (() => {
       rec.m = tidyName(texts[0] || '');
       rec.card = texts[1] || '';
       if (rec.a == null || rec.a === 0) rec.err = 'importo non trovato';
+      else if (Math.abs(rec.a) > MAX_CENTS) rec.err = 'importo non credibile';
+      else if (!rec.d && !rec.m) rec.err = 'manca data e nome';
       out.push(rec);
     });
     return out;
@@ -859,6 +867,17 @@ const L = (() => {
   }
   const adoptMonth = d => ({items: d && d.items && typeof d.items === 'object' ? clone(d.items) : {}});
 
+  // Removes movements with impossible amounts, left by a file that was read by mistake.
+  function dropAbsurd() {
+    let n = 0;
+    Object.keys(S.months).forEach(ym => {
+      const it = S.months[ym].items; let ch = false;
+      Object.keys(it).forEach(id => { const a = it[id] && it[id].a; if (typeof a !== 'number' || !isFinite(a) || Math.abs(a) > 10000000) { delete it[id]; n++; ch = true; } });
+      if (ch) Store.save('m-' + ym);
+    });
+    if (n) setTimeout(() => toast(n === 1 ? 'Ho tolto 1 movimento con un importo impossibile' : 'Ho tolto ' + n + ' movimenti con importi impossibili'), 400);
+    return n;
+  }
   function startLocal() {
     S.mode = 'local';
     try {
@@ -866,6 +885,7 @@ const L = (() => {
       if (raw) { S.cfg = adoptCfg(raw.cfg); Object.keys(raw.months || {}).forEach(ym => { S.months[ym] = adoptMonth(raw.months[ym]); }); }
     } catch (e) {}
     S.ready = true;
+    dropAbsurd();
     render();
   }
   function startDb(db, uid) {
@@ -1253,7 +1273,18 @@ const L = (() => {
       const buf = new Uint8Array(r.result);
       const sheet = (buf[0] === 0xD0 && buf[1] === 0xCF) || (buf[0] === 0x50 && buf[1] === 0x4B);
       let text = '';
-      if (!sheet) { try { text = new TextDecoder('utf-8').decode(buf); } catch (e) { text = ''; } }
+      if (!sheet) {
+        const head = buf.subarray(0, 4096);
+        let bad = 0;
+        for (const b of head) if (b === 0 || (b < 9) || (b > 13 && b < 32)) bad++;
+        const pdf = buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46;
+        if (pdf || bad > head.length * 0.01) {
+          S.preview = {fail: pdf ? 'Il PDF non si può leggere. Scarica dalla banca la lista movimenti in formato Excel e scegli quella.'
+            : 'Questo file non è una lista movimenti. Scegli il file Excel scaricato dalla banca oppure SpeseApplePay.txt.'};
+          return showPreview();
+        }
+        try { text = new TextDecoder('utf-8').decode(buf); } catch (e) { text = ''; }
+      }
       const table = sheet || /<table/i.test(text.slice(0, 6000)) || text.split(/\r?\n/).slice(0, 60).some(l => /descrizione|causale/i.test(l) && /data/i.test(l));
       if (!table) return readImport(text);
       if (!window.XLSX) { S.preview = {fail: 'Il lettore dei file Excel non si è ancora caricato. Controlla la connessione e scegli di nuovo il file.'}; return showPreview(); }
@@ -1463,6 +1494,15 @@ const L = (() => {
       case 'imp-go': return doImport();
       case 'csv': return exportCsv();
       case 'backup': return backup();
+      case 'wipe': {
+        if (!t.dataset.armed) { t.dataset.armed = '1'; t.textContent = 'Tocca di nuovo per cancellare tutto'; setTimeout(() => { delete t.dataset.armed; t.textContent = 'Cancella tutti i movimenti'; }, 5000); return; }
+        delete t.dataset.armed; t.textContent = 'Cancella tutti i movimenti';
+        Object.keys(S.months).forEach(ym => { S.months[ym] = {items: {}}; Store.save('m-' + ym); });
+        S.cfg = L.defaultCfg(); Store.save('config');
+        S.ym = nowLocal().slice(0, 7); S.filter = '';
+        go('spese');
+        return toast('Tutti i movimenti sono stati cancellati');
+      }
       case 'gh-save': {
         const repo = $('#gh-repo').value.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/, '').replace(/\/+$/, '');
         const token = $('#gh-token').value.trim();
